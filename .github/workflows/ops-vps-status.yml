@@ -1,0 +1,148 @@
+name: Ops · VPS status (read-only)
+
+# READ-ONLY production diagnostics for the MilesWeb VPS. MANUAL DISPATCH ONLY.
+#
+# This workflow reuses the SAME SSH mechanism and secret names as deploy.yml, but
+# it runs ONLY fixed, non-mutating diagnostics and prints classifications, counts,
+# SHAs and timestamps — never secrets, env values, database rows or PII. It NEVER
+# pulls, checks out, resets, builds, restarts, deploys, migrates, or writes
+# anything. It is a diagnostic, NOT a deployment mechanism.
+#
+# OFF by default: the job runs only when the repo variable OPS_STATUS_ENABLED is
+# "true" AND the VPS_* secrets are set. It also targets the `production`
+# Environment — attach required reviewers there for an approval gate.
+#
+# Enable (GitHub → Settings → Secrets and variables → Actions):
+#   Variables:  OPS_STATUS_ENABLED = true
+#   Secrets:    VPS_HOST, VPS_USER, VPS_SSH_KEY   (VPS_PORT optional, default 22)
+# Reviewers:    add required reviewers to the "production" Environment.
+
+on:
+  workflow_dispatch: {}
+
+# Least privilege: read the repo metadata only; every other scope is none.
+permissions:
+  contents: read
+
+# Never run two production-status probes at once; never cancel one mid-flight.
+concurrency:
+  group: ops-vps-status-production
+  cancel-in-progress: false
+
+jobs:
+  status:
+    name: VPS read-only status
+    runs-on: ubuntu-latest
+    # OFF unless a maintainer has explicitly enabled it (mirrors deploy.yml safety).
+    if: ${{ vars.OPS_STATUS_ENABLED == 'true' }}
+    # Reuse the protected production Environment; its approval gate (if reviewers
+    # are configured) applies before this job can run.
+    environment: production
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Read-only diagnostics over SSH
+        uses: appleboy/ssh-action@7eaf76671a0d7eec5d98ee897acda4f968735a17 # v1.2.0
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USER }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          port: ${{ secrets.VPS_PORT || '22' }}
+          command_timeout: "4m"
+          # A single, fixed, non-mutating diagnostic script. No workflow inputs are
+          # accepted, so no user-supplied text ever reaches this shell.
+          script: |
+            set -Eeuo pipefail
+
+            REPO_DIR=/opt/sreedo
+
+            echo "== GoCampusOS VPS read-only status =="
+            echo "utc_timestamp: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "server_label: milesweb-prod"
+
+            # --- 1. Validate the deployment checkout (fail safely otherwise) ---
+            if [ ! -d "$REPO_DIR/.git" ]; then
+              echo "FATAL: $REPO_DIR is absent or not a git repository"
+              exit 1
+            fi
+            cd "$REPO_DIR"
+
+            # --- 2-7. Git state (read-only; fetch updates only remote-tracking refs) ---
+            echo "head_sha: $(git rev-parse HEAD)"
+            echo "branch: $(git rev-parse --abbrev-ref HEAD)"
+            git fetch --quiet origin main || echo "git_fetch: unavailable"
+            echo "origin_main_sha: $(git rev-parse origin/main 2>/dev/null || echo unknown)"
+            echo "ahead_behind_HEAD_vs_origin_main: $(git rev-list --left-right --count HEAD...origin/main 2>/dev/null || echo unavailable)"
+            echo "worktree_dirty_count: $(git status --porcelain 2>/dev/null | wc -l | tr -d ' ')"
+
+            # --- 8-9. Containers (plain docker; targets the running stack regardless
+            #          of which compose files started it). Read-only ps/inspect. ---
+            echo "-- docker ps --"
+            docker ps --format 'table {{.Names}}\t{{.Status}}\t{{.Image}}' 2>/dev/null || echo "docker_ps: unavailable"
+            echo "-- container health / restarts / image / created --"
+            for c in $(docker ps -q 2>/dev/null); do
+              docker inspect --format '{{.Name}} state={{.State.Status}} health={{if .State.Health}}{{.State.Health.Status}}{{else}}n/a{{end}} restarts={{.RestartCount}} image={{.Image}} created={{.Created}}' "$c" 2>/dev/null || true
+            done
+
+            BACKEND=$(docker ps -q -f name=backend 2>/dev/null | head -1 || true)
+            POSTGRES=$(docker ps -q -f name=postgres 2>/dev/null | head -1 || true)
+            FRONTEND=$(docker ps -q -f name=frontend 2>/dev/null | head -1 || true)
+
+            # --- 10. Local backend health (localhost only), redacted to allowed keys ---
+            echo "-- local /health (allowed keys only) --"
+            curl -fsS --max-time 10 http://localhost/health 2>/dev/null \
+              | grep -oE '"(status|postgres|mongo|redis|uptime)":[^,}]*' || echo "health: unavailable"
+
+            # --- 11. Redis/Mongo presence in the RUNNING checkout (counts only) ---
+            echo "redis_dep_count: $(grep -cE '\"(redis|ioredis)\"' backend/package.json 2>/dev/null || echo 0)"
+            echo "mongo_dep_count: $(grep -cE '\"(mongodb|mongoose)\"' backend/package.json 2>/dev/null || echo 0)"
+            echo "app_health_redis_refs: $(grep -c 'redis' backend/src/app.ts 2>/dev/null || echo 0)"
+            echo "app_health_mongo_refs: $(grep -c 'mongo' backend/src/app.ts 2>/dev/null || echo 0)"
+
+            # --- 12. Disk usage (percentages only) ---
+            echo "disk_use_root: $(df -P / 2>/dev/null | awk 'NR==2{print $5}')"
+            echo "disk_use_repo: $(df -P "$REPO_DIR" 2>/dev/null | awk 'NR==2{print $5}')"
+
+            # --- 13-14. Backups (names/timestamps/counts only; no contents) ---
+            echo "latest_backup: $(ls -t "$REPO_DIR"/backup_*.sql 2>/dev/null | head -1 | xargs -r basename 2>/dev/null || echo none)"
+            echo "retained_backup_count: $(ls -1 "$REPO_DIR"/backup_*.sql 2>/dev/null | wc -l | tr -d ' ')"
+            if crontab -l 2>/dev/null | grep -q 'backup-db'; then
+              echo "nightly_backup_cron: ACTIVE"
+            else
+              echo "nightly_backup_cron: INACTIVE_or_unset"
+            fi
+
+            # --- 15. Safety switches: STATE ONLY, never values. printenv output is
+            #        captured into a local var and compared — it is never printed. ---
+            sw() { # sw <container-id> <VAR> <bool|set>
+              local cid="$1" var="$2" mode="$3" v=""
+              if [ -n "$cid" ]; then
+                v=$(docker exec "$cid" printenv "$var" 2>/dev/null || true)
+              fi
+              if [ "$mode" = "bool" ]; then
+                if [ "$v" = "true" ]; then echo "$var: ON"; else echo "$var: OFF"; fi
+              else
+                if [ -n "$v" ]; then echo "$var: SET"; else echo "$var: BLANK"; fi
+              fi
+            }
+            sw "$BACKEND"  ENFORCE_TEACHER_SCOPE        bool
+            sw "$BACKEND"  ENFORCE_TENANT_SUSPENSION    bool
+            sw "$BACKEND"  BILLING_ENFORCE_SUBSCRIPTION bool
+            sw "$BACKEND"  SEED_ON_START                bool
+            sw "$BACKEND"  JOB_WORKER_ENABLED           bool
+            sw "$BACKEND"  DOCUMENT_ENCRYPTION_KEY      set
+            sw "$BACKEND"  STORAGE_BUCKET               set
+            sw "$FRONTEND" NEXT_PUBLIC_UI_V2            bool
+
+            # --- 16. Seeded-identity match COUNT only (fixed emails from db/seed.ts;
+            #        read-only SELECT run inside the postgres container; creds resolve
+            #        inside the container and are never printed). ---
+            if [ -n "$POSTGRES" ]; then
+              cnt=$(docker exec "$POSTGRES" sh -lc 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc "SELECT count(*) FROM users WHERE email IN ('"'"'admin@sreedo.edu'"'"','"'"'super@sreedo.edu'"'"','"'"'student@sreedo.edu'"'"','"'"'parent@sreedo.edu'"'"')"' 2>/dev/null | tr -d '[:space:]' || true)
+              echo "seeded_identity_match_count: ${cnt:-unavailable}"
+            else
+              echo "seeded_identity_match_count: unavailable"
+            fi
+
+            echo "== end (read-only; no changes made) =="
